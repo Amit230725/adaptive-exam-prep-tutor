@@ -166,13 +166,13 @@ def init_db() -> None:
 
             -- Question Calibration (Rasch IRT parameters)
             CREATE TABLE IF NOT EXISTS items (
-                id TEXT PRIMARY KEY,
-                concept TEXT NOT NULL,
-                difficulty_b REAL NOT NULL,
-                initial_label INTEGER NOT NULL,
-                attempts_count INTEGER DEFAULT 0,
-                correct_count INTEGER DEFAULT 0,
-                updated_at REAL NOT NULL
+                question_id TEXT PRIMARY KEY,
+                concept TEXT,
+                difficulty_label INTEGER NOT NULL,
+                calibrated_b REAL NOT NULL,
+                n_answers INTEGER DEFAULT 0,
+                n_correct INTEGER DEFAULT 0,
+                updated_at REAL DEFAULT 0
             );
 
             -- Teacher Interventions & Group Remediation
@@ -249,6 +249,26 @@ def init_db() -> None:
                         cur.execute(f"ALTER TABLE {table} ADD COLUMN {col} {col_type}")
                 except Exception:
                     pass
+
+            # Ensure items table has question_id and calibrated_b columns
+            try:
+                cur.execute("PRAGMA table_info(items)")
+                item_cols = {r["name"] for r in cur.fetchall()}
+                if item_cols and ("question_id" not in item_cols or "calibrated_b" not in item_cols):
+                    cur.execute("DROP TABLE IF EXISTS items")
+                    cur.execute("""
+                    CREATE TABLE items (
+                        question_id TEXT PRIMARY KEY,
+                        concept TEXT,
+                        difficulty_label INTEGER NOT NULL,
+                        calibrated_b REAL NOT NULL,
+                        n_answers INTEGER DEFAULT 0,
+                        n_correct INTEGER DEFAULT 0,
+                        updated_at REAL DEFAULT 0
+                    )
+                    """)
+            except Exception:
+                pass
 
             conn.commit()
         finally:
@@ -843,108 +863,150 @@ def delete_student_data(student_id: str) -> None:
 # RASCH ITEM CALIBRATION STORE (Section 10)
 # -----------------------------------------------------------------------------
 def get_item_calibration(question_id: str, default_label: int = 2) -> Tuple[float, int, int]:
-    """Fetches calibrated difficulty b, n_answers, and n_correct for an item."""
+    """Fetches calibrated difficulty b, n_answers, and n_correct for an item (failsafe)."""
     from core.calibration import LABEL_TO_B0
-    conn = get_connection()
+    fallback = (LABEL_TO_B0.get(default_label, 0.0), 0, 0)
     try:
-        cur = conn.cursor()
-        cur.execute("SELECT calibrated_b, n_answers, n_correct FROM items WHERE question_id = ?", (question_id,))
-        row = cur.fetchone()
-        if row:
-            return float(row["calibrated_b"]), int(row["n_answers"]), int(row["n_correct"])
-        return LABEL_TO_B0.get(default_label, 0.0), 0, 0
-    finally:
-        conn.close()
-
-def save_item_calibration(
-    question_id: str,
-    difficulty_label: int,
-    new_b: float,
-    is_correct: bool,
-    *args, **kwargs
-) -> None:
-    """Saves updated Rasch calibrated difficulty b."""
-    with _LOCK:
         conn = get_connection()
         try:
             cur = conn.cursor()
-            cur.execute("""
-            INSERT INTO items (question_id, difficulty_label, calibrated_b, n_answers, n_correct)
-            VALUES (?, ?, ?, 1, ?)
-            ON CONFLICT(question_id) DO UPDATE SET
-                calibrated_b = excluded.calibrated_b,
-                n_answers = n_answers + 1,
-                n_correct = n_correct + excluded.n_correct
-            """, (question_id, difficulty_label, new_b, 1 if is_correct else 0))
-            conn.commit()
+            cur.execute("PRAGMA table_info(items)")
+            cols = {r["name"] for r in cur.fetchall()}
+            if not cols:
+                return fallback
+            col_qid = "question_id" if "question_id" in cols else "id"
+            col_b = "calibrated_b" if "calibrated_b" in cols else "difficulty_b"
+            col_ans = "n_answers" if "n_answers" in cols else "attempts_count"
+            col_cor = "n_correct" if "n_correct" in cols else "correct_count"
+
+            cur.execute(f"SELECT {col_b}, {col_ans}, {col_cor} FROM items WHERE {col_qid} = ?", (question_id,))
+            row = cur.fetchone()
+            if row:
+                return float(row[0]), int(row[1]), int(row[2])
+            return fallback
         finally:
             conn.close()
+    except Exception:
+        return fallback
+
+def save_item_calibration(*args, **kwargs) -> None:
+    """Saves updated Rasch calibrated difficulty b (failsafe, dual-signature).
+    Supports:
+      save_item_calibration(question_id, difficulty_label, new_b, is_correct)
+      save_item_calibration(item_id, concept, difficulty_b, initial_label, attempts, correct)
+    """
+    with _LOCK:
+        try:
+            conn = get_connection()
+            try:
+                cur = conn.cursor()
+                cur.execute("PRAGMA table_info(items)")
+                cols = {r["name"] for r in cur.fetchall()}
+                if not cols:
+                    return
+                col_qid = "question_id" if "question_id" in cols else "id"
+                col_b = "calibrated_b" if "calibrated_b" in cols else "difficulty_b"
+                col_label = "difficulty_label" if "difficulty_label" in cols else "initial_label"
+                col_ans = "n_answers" if "n_answers" in cols else "attempts_count"
+                col_cor = "n_correct" if "n_correct" in cols else "correct_count"
+
+                if len(args) == 4:
+                    qid, label, new_b, is_correct = args
+                    delta_ans = 1
+                    delta_cor = 1 if is_correct else 0
+                    cur.execute(f"""
+                    INSERT INTO items ({col_qid}, {col_label}, {col_b}, {col_ans}, {col_cor})
+                    VALUES (?, ?, ?, ?, ?)
+                    ON CONFLICT({col_qid}) DO UPDATE SET
+                        {col_b} = excluded.{col_b},
+                        {col_ans} = items.{col_ans} + excluded.{col_ans},
+                        {col_cor} = items.{col_cor} + excluded.{col_cor}
+                    """, (qid, label, float(new_b), delta_ans, delta_cor))
+                elif len(args) == 6:
+                    item_id, concept, difficulty_b, initial_label, attempts, correct = args
+                    cur.execute(f"""
+                    INSERT INTO items ({col_qid}, {col_label}, {col_b}, {col_ans}, {col_cor})
+                    VALUES (?, ?, ?, ?, ?)
+                    ON CONFLICT({col_qid}) DO UPDATE SET
+                        {col_b} = excluded.{col_b},
+                        {col_ans} = excluded.{col_ans},
+                        {col_cor} = excluded.{col_cor}
+                    """, (item_id, initial_label, float(difficulty_b), int(attempts), int(correct)))
+                elif "question_id" in kwargs:
+                    qid = kwargs["question_id"]
+                    label = kwargs.get("difficulty_label", 2)
+                    new_b = kwargs.get("new_b", 0.0)
+                    is_correct = kwargs.get("is_correct", False)
+                    cur.execute(f"""
+                    INSERT INTO items ({col_qid}, {col_label}, {col_b}, {col_ans}, {col_cor})
+                    VALUES (?, ?, ?, 1, ?)
+                    ON CONFLICT({col_qid}) DO UPDATE SET
+                        {col_b} = excluded.{col_b},
+                        {col_ans} = items.{col_ans} + 1,
+                        {col_cor} = items.{col_cor} + excluded.{col_cor}
+                    """, (qid, label, float(new_b), 1 if is_correct else 0))
+                conn.commit()
+            finally:
+                conn.close()
+        except Exception:
+            pass
 
 def get_all_calibrated_items() -> List[Dict[str, Any]]:
     """Returns calibration statistics for all questions in the bank."""
     from core.bank import QUESTION_BANK
     from core.calibration import LABEL_TO_B0, format_calibration_summary
     with _LOCK:
-        conn = get_connection()
+        db_items = {}
         try:
-            cur = conn.cursor()
-            cur.execute("SELECT question_id, difficulty_label, calibrated_b, n_answers, n_correct FROM items")
-            db_items = {r["question_id"]: r for r in cur.fetchall()}
+            conn = get_connection()
+            try:
+                cur = conn.cursor()
+                cur.execute("PRAGMA table_info(items)")
+                cols = {r["name"] for r in cur.fetchall()}
+                if cols:
+                    col_qid = "question_id" if "question_id" in cols else "id"
+                    col_b = "calibrated_b" if "calibrated_b" in cols else "difficulty_b"
+                    col_ans = "n_answers" if "n_answers" in cols else "attempts_count"
+                    col_cor = "n_correct" if "n_correct" in cols else "correct_count"
+                    cur.execute(f"SELECT {col_qid}, {col_b}, {col_ans}, {col_cor} FROM items")
+                    for r in cur.fetchall():
+                        db_items[r[col_qid]] = {
+                            "calibrated_b": float(r[col_b]),
+                            "n_answers": int(r[col_ans]),
+                            "n_correct": int(r[col_cor]),
+                        }
+            finally:
+                conn.close()
+        except Exception:
+            pass
 
-            result = []
-            for q in QUESTION_BANK:
-                qid = q["id"]
-                label_d = q["difficulty_label"]
-                if qid in db_items:
-                    row = db_items[qid]
-                    cal_b = float(row["calibrated_b"])
-                    n_ans = int(row["n_answers"])
-                    n_cor = int(row["n_correct"])
-                else:
-                    cal_b = LABEL_TO_B0.get(label_d, 0.0)
-                    n_ans = 0
-                    n_cor = 0
+        result = []
+        for q in QUESTION_BANK:
+            qid = q["id"]
+            label_d = q["difficulty_label"]
+            if qid in db_items:
+                row = db_items[qid]
+                cal_b = float(row["calibrated_b"])
+                n_ans = int(row["n_answers"])
+                n_cor = int(row["n_correct"])
+            else:
+                cal_b = LABEL_TO_B0.get(label_d, 0.0)
+                n_ans = 0
+                n_cor = 0
 
-                summary = format_calibration_summary(label_d, cal_b, n_ans)
-                result.append({
-                    "Question_ID": qid,
-                    "Concept": q["concept"],
-                    "Label_Level": label_d,
-                    "Labelled_b0": summary["labelled_b"],
-                    "Calibrated_b": summary["calibrated_b"],
-                    "Responses_Seen": n_ans,
-                    "Success_Rate": f"{int((n_cor / n_ans) * 100)}%" if n_ans > 0 else "N/A",
-                    "Calibration_Status": summary["status"],
-                })
+            summary = format_calibration_summary(label_d, cal_b, n_ans)
+            result.append({
+                "Question_ID": qid,
+                "Concept": q["concept"],
+                "Label_Level": label_d,
+                "Labelled_b0": summary["labelled_b"],
+                "Calibrated_b": summary["calibrated_b"],
+                "Responses_Seen": n_ans,
+                "Success_Rate": f"{int((n_cor / n_ans) * 100)}%" if n_ans > 0 else "N/A",
+                "Calibration_Status": summary["status"],
+            })
 
-            return result
-        finally:
-            conn.close()
-
-def save_item_calibration(
-    item_id: str,
-    concept: str,
-    difficulty_b: float,
-    initial_label: int,
-    attempts: int,
-    correct: int,
-) -> None:
-    """Saves calibrated difficulty b."""
-    with _LOCK:
-        conn = get_connection()
-        try:
-            cur = conn.cursor()
-            cur.execute("""
-            INSERT INTO items (question_id, difficulty_label, calibrated_b, n_answers, n_correct)
-            VALUES (?, ?, ?, ?, ?)
-            ON CONFLICT(question_id) DO UPDATE SET
-                calibrated_b = excluded.calibrated_b,
-                n_answers = excluded.n_answers,
-                n_correct = excluded.n_correct
-            """, (item_id, initial_label, difficulty_b, attempts, correct))
-            conn.commit()
-        finally:
-            conn.close()
+        return result
 
 def get_real_students_mastery(class_code: str = "CBSE10-PHYS") -> List[Dict[str, Any]]:
     """Returns a list of real student mastery records formatted for teacher dashboard/heatmaps."""
